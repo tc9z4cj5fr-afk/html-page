@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Claude Crazy</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>%E2%9C%B3</text></svg>" />
+<style>
+  :root {
+    --bg: #08060e;
+    --ink: #f4efe6;
+    --clay: #d97757;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: ui-monospace, SFMono-Regular, Menlo, "DejaVu Sans Mono", monospace;
+    overflow: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #scene { display: block; position: fixed; inset: 0; touch-action: none; cursor: crosshair; }
+
+  .hud {
+    position: fixed;
+    z-index: 2;
+    font-size: 11px;
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    opacity: .62;
+    pointer-events: none;
+  }
+  .hud.tl { top: 18px; left: 20px; }
+  .hud.tr { top: 18px; right: 20px; text-align: right; }
+  .hud b { color: var(--clay); font-weight: 700; }
+
+  .bar {
+    position: fixed;
+    z-index: 3;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: calc(100vw - 32px);
+  }
+  .chip {
+    appearance: none;
+    border: 1px solid rgba(244, 239, 230, .22);
+    background: rgba(244, 239, 230, .05);
+    color: var(--ink);
+    font: inherit;
+    font-size: 11px;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    padding: 8px 13px;
+    border-radius: 999px;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    transition: background .18s ease, border-color .18s ease, transform .18s ease;
+  }
+  .chip:hover { background: rgba(244, 239, 230, .12); border-color: rgba(244, 239, 230, .45); }
+  .chip:active { transform: scale(.95); }
+  .chip[aria-pressed="true"] {
+    background: var(--clay);
+    border-color: var(--clay);
+    color: #1a0d08;
+    font-weight: 700;
+  }
+  @media (max-width: 560px) {
+    .hud.tr { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+
+<div class="hud tl">✳ claude <b>crazy</b><br /><span id="stat">—</span></div>
+<div class="hud tr">click: shockwave<br />drag: shove the swarm<br />space / x / c: keys</div>
+
+<div class="bar">
+  <button class="chip" id="btnMorph">morph ␣</button>
+  <button class="chip" id="btnChaos" aria-pressed="false">chaos x</button>
+  <button class="chip" id="btnTrails" aria-pressed="true">trails c</button>
+  <button class="chip" id="btnBoom">boom ↯</button>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const cvs = document.getElementById("scene");
+  const ctx = cvs.getContext("2d", { alpha: false });
+  const statEl = document.getElementById("stat");
+
+  const BG = "#08060e";
+  const WORDS = ["CLAUDE", "CRAZY", "✳", "SWARM", "GO", "WILD", "✳"];
+  const FONT = '900 __SIZE__px ui-monospace, SFMono-Regular, Menlo, "DejaVu Sans Mono", monospace';
+  const MAX_PARTICLES = 4200;
+
+  let W = 0, H = 0, DPR = 1;
+  let particles = [];
+  let waves = [];
+  let wordIndex = 0;
+  let chaos = 0;          // 0 → 1, eased toward chaosTarget
+  let chaosTarget = 0;
+  let trails = true;
+  let t = 0;
+  let lastMorph = 0;
+  let fps = 0;
+
+  const pointer = { x: -1e5, y: -1e5, px: -1e5, py: -1e5, down: false, active: false };
+
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // ---- text sampling -------------------------------------------------------
+  const off = document.createElement("canvas");
+  const octx = off.getContext("2d", { willReadFrequently: true });
+
+  function sampleText(text) {
+    off.width = Math.max(1, Math.floor(W));
+    off.height = Math.max(1, Math.floor(H));
+    octx.clearRect(0, 0, off.width, off.height);
+    octx.fillStyle = "#fff";
+    octx.textAlign = "center";
+    octx.textBaseline = "middle";
+
+    // size to the glyphs' actual ink, so a lone "✳" fills the screen like a word does
+    const probe = 200;
+    octx.font = FONT.replace("__SIZE__", probe);
+    const m = octx.measureText(text);
+    const inkW = (m.actualBoundingBoxLeft + m.actualBoundingBoxRight) || m.width || 1;
+    const inkH = (m.actualBoundingBoxAscent + m.actualBoundingBoxDescent) || probe * 0.72;
+    const size = Math.max(24, probe * Math.min((W * 0.82) / inkW, (H * 0.62) / inkH));
+    octx.font = FONT.replace("__SIZE__", size);
+    octx.fillText(text, off.width / 2, off.height / 2);
+
+    const data = octx.getImageData(0, 0, off.width, off.height).data;
+    const gap = W < 620 ? 4 : 5;
+    const pts = [];
+    for (let y = 0; y < off.height; y += gap) {
+      const row = y * off.width;
+      for (let x = 0; x < off.width; x += gap) {
+        if (data[(row + x) * 4 + 3] > 128) {
+          pts.push(
+            x + (Math.random() - 0.5) * gap,
+            y + (Math.random() - 0.5) * gap
+          );
+        }
+      }
+    }
+    // recenter on the sampled ink, not the font's optical box
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < pts.length; i += 2) {
+      if (pts[i] < minX) minX = pts[i];
+      if (pts[i] > maxX) maxX = pts[i];
+      if (pts[i + 1] < minY) minY = pts[i + 1];
+      if (pts[i + 1] > maxY) maxY = pts[i + 1];
+    }
+    if (pts.length) {
+      const shiftX = W / 2 - (minX + maxX) / 2;
+      const shiftY = H / 2 - (minY + maxY) / 2;
+      for (let i = 0; i < pts.length; i += 2) {
+        pts[i] += shiftX;
+        pts[i + 1] += shiftY;
+      }
+    }
+
+    return pts; // flat [x, y, x, y, ...]
+  }
+
+  function morph(text, instant) {
+    const pts = sampleText(text);
+    let count = pts.length / 2;
+    let stride = 1;
+    if (count > MAX_PARTICLES) {
+      stride = Math.ceil(count / MAX_PARTICLES);
+      count = Math.floor(count / stride);
+    }
+
+    // grow / shrink the pool, reusing live particles so the swarm flows between words
+    while (particles.length < count) {
+      const edge = Math.random() * Math.PI * 2;
+      particles.push({
+        x: W / 2 + Math.cos(edge) * W,
+        y: H / 2 + Math.sin(edge) * H,
+        vx: 0, vy: 0, tx: 0, ty: 0,
+        hue: Math.random() * 360,
+        wob: Math.random() * Math.PI * 2
+      });
+    }
+    if (particles.length > count) particles.length = count;
+
+    for (let i = 0; i < count; i++) {
+      const p = particles[i];
+      const j = (i * stride) * 2;
+      p.tx = pts[j];
+      p.ty = pts[j + 1];
+      if (instant) { p.x = p.tx; p.y = p.ty; p.vx = p.vy = 0; }
+    }
+    lastMorph = t;
+  }
+
+  function nextWord(dir) {
+    wordIndex = (wordIndex + (dir || 1) + WORDS.length) % WORDS.length;
+    morph(WORDS[wordIndex], false);
+    // a little kick so the transition reads as an explosion, not a slide
+    for (const p of particles) {
+      p.vx += (Math.random() - 0.5) * 26;
+      p.vy += (Math.random() - 0.5) * 26;
+    }
+  }
+
+  // ---- layout --------------------------------------------------------------
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    cvs.width = Math.floor(W * DPR);
+    cvs.height = Math.floor(H * DPR);
+    cvs.style.width = W + "px";
+    cvs.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, 0, W, H);
+    morph(WORDS[wordIndex], true);
+  }
+
+  // ---- interaction ---------------------------------------------------------
+  function boom(x, y, power) {
+    waves.push({ x, y, r: 0, life: 1 });
+    const strength = power * (1 + chaos * 1.6);
+    for (const p of particles) {
+      const dx = p.x - x, dy = p.y - y;
+      const d2 = dx * dx + dy * dy + 900;
+      const f = strength / d2;
+      p.vx += dx * f;
+      p.vy += dy * f;
+      p.hue = (p.hue + 40) % 360;
+    }
+  }
+
+  function pointerPos(e) {
+    const pt = e.touches ? e.touches[0] : e;
+    return { x: pt.clientX, y: pt.clientY };
+  }
+
+  cvs.addEventListener("pointerdown", (e) => {
+    const { x, y } = pointerPos(e);
+    pointer.x = pointer.px = x;
+    pointer.y = pointer.py = y;
+    pointer.down = true;
+    pointer.active = true;
+    boom(x, y, 260000);
+    cvs.setPointerCapture?.(e.pointerId);
+  });
+  cvs.addEventListener("pointermove", (e) => {
+    const { x, y } = pointerPos(e);
+    pointer.px = pointer.x; pointer.py = pointer.y;
+    pointer.x = x; pointer.y = y;
+    pointer.active = true;
+  });
+  const release = () => { pointer.down = false; };
+  cvs.addEventListener("pointerup", release);
+  cvs.addEventListener("pointercancel", release);
+  cvs.addEventListener("pointerleave", () => { pointer.active = false; pointer.down = false; });
+
+  function setChaos(on) {
+    chaosTarget = on ? 1 : 0;
+    document.getElementById("btnChaos").setAttribute("aria-pressed", String(on));
+  }
+  function setTrails(on) {
+    trails = on;
+    document.getElementById("btnTrails").setAttribute("aria-pressed", String(on));
+  }
+
+  document.getElementById("btnMorph").addEventListener("click", () => nextWord(1));
+  document.getElementById("btnChaos").addEventListener("click", () => setChaos(chaosTarget < 0.5));
+  document.getElementById("btnTrails").addEventListener("click", () => setTrails(!trails));
+  document.getElementById("btnBoom").addEventListener("click", () => boom(W / 2, H / 2, 900000));
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === " ") { e.preventDefault(); nextWord(1); }
+    else if (e.key === "x" || e.key === "X") setChaos(chaosTarget < 0.5);
+    else if (e.key === "c" || e.key === "C") setTrails(!trails);
+    else if (e.key === "Enter") boom(W / 2, H / 2, 900000);
+  });
+
+  window.addEventListener("resize", () => {
+    clearTimeout(resize._id);
+    resize._id = setTimeout(resize, 120);
+  });
+
+  // ---- the loop ------------------------------------------------------------
+  // Cheap trig "noise": no libraries, still swirls convincingly.
+  function flowAngle(x, y, time) {
+    return (
+      Math.sin(x * 0.0042 + time * 0.7) * 1.9 +
+      Math.cos(y * 0.0037 - time * 0.55) * 1.9 +
+      Math.sin((x + y) * 0.0016 + time * 0.3) * 1.4
+    );
+  }
+
+  let last = performance.now();
+
+  function frame(now) {
+    const dt = Math.min((now - last) / 16.667, 3);
+    last = now;
+    t += dt * 0.016;
+    fps += ((1000 / Math.max(1, now - (frame._prev || now - 16))) - fps) * 0.05;
+    frame._prev = now;
+
+    chaos += (chaosTarget - chaos) * 0.05 * dt;
+
+    // background / trails
+    if (trails) {
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "rgba(8, 6, 14, " + (0.13 + chaos * 0.05) + ")";
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = BG;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    const spring = (0.05 - chaos * 0.042) * dt;
+    const damp = Math.pow(0.86 - chaos * 0.06, dt);
+    const turb = (0.35 + chaos * 3.6) * dt;
+    const dragX = pointer.x - pointer.px;
+    const dragY = pointer.y - pointer.py;
+
+    ctx.globalCompositeOperation = "lighter";
+
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+
+      // pull home
+      p.vx += (p.tx - p.x) * spring;
+      p.vy += (p.ty - p.y) * spring;
+
+      // swirl
+      const a = flowAngle(p.x, p.y, t);
+      p.vx += Math.cos(a) * turb;
+      p.vy += Math.sin(a) * turb;
+
+      // pointer field: push away, and fling along the drag
+      if (pointer.active) {
+        const dx = p.x - pointer.x, dy = p.y - pointer.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 26000) {
+          const f = (1 - d2 / 26000) * (pointer.down ? 3.2 : 1.5) * dt;
+          const inv = 1 / Math.sqrt(d2 + 1);
+          p.vx += dx * inv * f * 9 + dragX * f * 0.22;
+          p.vy += dy * inv * f * 9 + dragY * f * 0.22;
+        }
+      }
+
+      p.vx *= damp;
+      p.vy *= damp;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      // wrap the strays back in so the swarm never bleeds away
+      if (p.x < -120) p.x = W + 120; else if (p.x > W + 120) p.x = -120;
+      if (p.y < -120) p.y = H + 120; else if (p.y > H + 120) p.y = -120;
+
+      const speed = Math.abs(p.vx) + Math.abs(p.vy);
+      const settle = Math.min(1, speed * 0.09);
+
+      // calm = clay/amber, fast = full spectrum
+      const hue = chaos > 0.02 || settle > 0.15
+        ? (p.hue + t * 40 + speed * 6) % 360
+        : (18 + settle * 40 + Math.sin(t + p.wob) * 8);
+      const light = 46 + settle * 20 - chaos * 6; // additive blending blows out fast
+      const size = 1.5 + settle * 1.9 + chaos * 0.7;
+
+      ctx.fillStyle = "hsl(" + hue.toFixed(0) + " 92% " + light.toFixed(0) + "%)";
+      ctx.fillRect(p.x - size / 2, p.y - size / 2, size, size);
+    }
+
+    // shockwave rings
+    for (let i = waves.length - 1; i >= 0; i--) {
+      const w = waves[i];
+      w.r += (14 + chaos * 8) * dt;
+      w.life -= 0.018 * dt;
+      if (w.life <= 0) { waves.splice(i, 1); continue; }
+      ctx.strokeStyle = "hsla(" + ((t * 60 + w.r) % 360).toFixed(0) + " 95% 65% / " + (w.life * 0.5).toFixed(3) + ")";
+      ctx.lineWidth = 2 + w.life * 3;
+      ctx.beginPath();
+      ctx.arc(w.x, w.y, w.r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.globalCompositeOperation = "source-over";
+
+    // auto-morph keeps the page alive when nobody is touching it
+    if (!reduced && t - lastMorph > 6.5) nextWord(1);
+
+    if (Math.floor(t * 2) !== frame._stamp) {
+      frame._stamp = Math.floor(t * 2);
+      statEl.textContent =
+        particles.length + " particles · " + Math.round(fps) + " fps" + (chaos > 0.5 ? " · CHAOS" : "");
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  resize();
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => resize());
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
