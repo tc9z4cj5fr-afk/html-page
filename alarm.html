@@ -1,0 +1,168 @@
+<title>Подъём к 17:00</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Single dark alarm screen: one huge clock, one big action button */
+:root {
+  --bg: #0b0d12; --fg: #f2f4f8; --muted: #8a93a6; --accent: #ffb020; --alarm: #ff2a2a; --ok: #2ecc71;
+  --display: "Oswald", "Arial Narrow", Impact, sans-serif;
+  --body: "Inter Tight", system-ui, sans-serif;
+  color-scheme: dark;
+}
+html, body { height: 100%; }
+body {
+  background: var(--bg); color: var(--fg); font-family: var(--body);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px;
+  text-align: center; padding-block: 24px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  box-sizing: border-box; overflow: hidden;
+}
+.clock { font-family: var(--display); font-size: clamp(72px, 24vw, 220px); line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.sub { font-size: clamp(16px, 4vw, 24px); color: var(--muted); max-width: 32ch; text-wrap: balance; }
+.sub b { color: var(--accent); }
+button {
+  font: 600 clamp(20px, 5vw, 30px) var(--body); border: 0; border-radius: 14px; padding: 22px 40px; cursor: pointer;
+  background: var(--accent); color: #111; min-width: min(320px, 90vw);
+}
+button:focus-visible { outline: 4px solid var(--fg); outline-offset: 4px; }
+button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--muted); font-size: 16px; padding: 12px 20px; min-width: 0; }
+#wake { background: var(--ok); font-size: clamp(28px, 8vw, 56px); padding: 36px 48px; }
+.row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+.note { font-size: 13px; color: var(--muted); max-width: 46ch; }
+body.ringing { animation: flash .5s steps(1) infinite; }
+body.ringing .sub { color: var(--fg); }
+@keyframes flash { 0% { background: var(--alarm); } 50% { background: #fff; color: #000; } }
+@media (prefers-reduced-motion: reduce) { body.ringing { animation-duration: 1.5s; } }
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Oswald:wght@600&family=Inter+Tight:wght@400;600&display=swap">
+
+<div class="clock" id="clock">--:--:--</div>
+<div class="sub" id="status">Встреча в <b>17:00</b>. Будильник сработает в <b>16:35</b> по Минску.</div>
+
+<div class="row" id="idleRow">
+  <button id="arm">Включить будильник</button>
+</div>
+<div class="row" id="armedRow" hidden>
+  <button class="secondary" id="test">Проверить звук 3 сек</button>
+  <button class="secondary" id="disarm">Выключить</button>
+</div>
+<div class="row" id="ringRow" hidden>
+  <button id="wake">Я проснулся</button>
+</div>
+<p class="note" id="note">Нажмите «Включить» заранее: браузер даёт звук только после касания. Оставьте вкладку открытой, громкость на максимум, планшет на зарядке, режим «Не беспокоить» выключен.</p>
+
+<script>
+(() => {
+  // 16:35 Minsk = 13:35 UTC (Minsk is UTC+3 all year), meeting 17:00 = 14:00 UTC
+  const now0 = new Date();
+  const TARGET = Date.UTC(now0.getUTCFullYear(), now0.getUTCMonth(), now0.getUTCDate(), 13, 35);
+  const MEETING = TARGET + 25 * 60 * 1000;
+  const $ = id => document.getElementById(id);
+  let ctx, master, sirenTimer, vibTimer, lock, armed = false, ringing = false, done = false;
+
+  const minskTime = t => new Date(t + 3 * 3600e3).toISOString().slice(11, 19);
+
+  function ensureAudio() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const comp = ctx.createDynamicsCompressor();
+      comp.connect(ctx.destination);
+      master = ctx.createGain(); master.gain.value = 0; master.connect(comp);
+      // near-silent keepalive so the audio context is not suspended while waiting
+      const keep = ctx.createOscillator(), kg = ctx.createGain();
+      kg.gain.value = 0.0001; keep.connect(kg); kg.connect(ctx.destination); keep.start();
+    }
+    if (ctx.state === "suspended") ctx.resume();
+  }
+
+  function startSiren(rampSec) {
+    ensureAudio();
+    const t = ctx.currentTime;
+    master.gain.cancelScheduledValues(t);
+    master.gain.setValueAtTime(0.15, t);
+    master.gain.linearRampToValueAtTime(1, t + rampSec);
+    const o1 = ctx.createOscillator(), o2 = ctx.createOscillator();
+    o1.type = "sawtooth"; o2.type = "square";
+    o1.connect(master); o2.connect(master);
+    o1.start(); o2.start();
+    let up = true;
+    const sweep = () => {
+      const s = ctx.currentTime;
+      o1.frequency.setValueAtTime(up ? 650 : 1500, s);
+      o1.frequency.linearRampToValueAtTime(up ? 1500 : 650, s + 0.45);
+      o2.frequency.setValueAtTime(up ? 1300 : 3000, s);
+      o2.frequency.linearRampToValueAtTime(up ? 3000 : 1300, s + 0.45);
+      up = !up;
+    };
+    sweep();
+    sirenTimer = setInterval(sweep, 450);
+    if (navigator.vibrate) vibTimer = setInterval(() => navigator.vibrate([600, 200, 600]), 1500);
+    return () => {
+      clearInterval(sirenTimer); clearInterval(vibTimer);
+      if (navigator.vibrate) navigator.vibrate(0);
+      master.gain.cancelScheduledValues(ctx.currentTime);
+      master.gain.setValueAtTime(0, ctx.currentTime);
+      o1.stop(); o2.stop();
+    };
+  }
+
+  async function keepAwake() {
+    try { if ("wakeLock" in navigator && !lock) { lock = await navigator.wakeLock.request("screen"); lock.addEventListener("release", () => lock = null); } } catch (e) {}
+  }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && armed) { keepAwake(); ensureAudio(); } });
+
+  let stopSiren = null;
+  function ring() {
+    if (ringing) return;
+    ringing = true;
+    document.body.classList.add("ringing");
+    $("armedRow").hidden = true; $("ringRow").hidden = false;
+    $("status").innerHTML = "ПОДЪЁМ! Встреча в <b>17:00</b>. В 16:40 уйдёт автосообщение.";
+    stopSiren = startSiren(60);
+  }
+
+  function setArmed(on) {
+    armed = on;
+    $("idleRow").hidden = on; $("armedRow").hidden = !on;
+    $("note").hidden = on;
+    if (on) { ensureAudio(); keepAwake(); }
+    else if (lock) { lock.release(); }
+  }
+
+  $("arm").onclick = () => setArmed(true);
+  $("disarm").onclick = () => setArmed(false);
+  $("test").onclick = () => {
+    if (ringing) return;
+    const stop = startSiren(3);
+    $("test").disabled = true;
+    setTimeout(() => { stop(); $("test").disabled = false; }, 3000);
+  };
+  $("wake").onclick = () => {
+    if (stopSiren) stopSiren();
+    ringing = false; done = true; armed = false;
+    document.body.classList.remove("ringing");
+    $("ringRow").hidden = true;
+    $("status").innerHTML = "Отлично. Встреча в <b>17:00</b>.";
+    document.title = "Подъём к 17:00";
+    if (lock) lock.release();
+  };
+
+  function tick() {
+    const n = Date.now();
+    $("clock").textContent = minskTime(n);
+    if (armed && !ringing && !done) {
+      if (n >= MEETING) {
+        $("status").innerHTML = "Время встречи наступило: <b>17:00</b>.";
+      } else if (n >= TARGET) {
+        ring();
+      } else {
+        const left = Math.ceil((TARGET - n) / 1000);
+        const h = Math.floor(left / 3600), m = Math.floor(left % 3600 / 60), s = left % 60;
+        $("status").innerHTML = `Будильник включён. Сработает в <b>16:35</b> через ${h ? h + " ч " : ""}${m} мин ${s} с.`;
+      }
+    }
+    if (ringing) document.title = document.title === "ПОДЪЁМ!" ? "⏰ 17:00" : "ПОДЪЁМ!";
+  }
+  tick();
+  setInterval(tick, 1000);
+})();
+</script>
